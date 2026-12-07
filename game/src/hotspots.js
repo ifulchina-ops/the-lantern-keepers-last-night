@@ -1,5 +1,7 @@
 // Hotspots: what can be clicked in each scene, what the cursor calls it,
 // and what happens for every verb and every satchel item.
+// R2: touch two-tap preview, ring labels that name the current direction,
+// and nearest-band ring hit-testing with a kinder tolerance.
 
 import { G, ITEMS, has, give, drop, ringsSolved } from './state.js';
 import { say, sayOne, talkToBram } from './dialogue.js';
@@ -152,6 +154,20 @@ function turnRing(name) {
 }
 
 const RING_NAMES = { sun: 'Sun Ring', moon: 'Moon Ring', star: 'Star Ring' };
+const DIR_NAMES = ['North', 'East', 'South', 'West'];
+
+// Hover label for a ring: names where it points now, so the rhyme can be
+// checked against the cursor instead of the readout stack alone.
+export function ringLabel(name) {
+  return `Turn the ${RING_NAMES[name]} — now ${DIR_NAMES[G.rings[name]]}`;
+}
+
+// Touch has no hover: the first tap on a hotspot previews its label, a
+// second tap on the same hotspot acts. Taps on empty ground walk at once.
+export function touchTapAction(previewId, tappedId) {
+  if (!tappedId) return 'act';
+  return previewId === tappedId ? 'act' : 'preview';
+}
 
 // Use a held satchel item on a hotspot. Returns true when it did something.
 function useItemOn(item, hs) {
@@ -203,7 +219,8 @@ export function interact(verb, hs) {
 
 export function labelFor(hs) {
   if (!hs) return '';
-  if (G.held && !hs.id.startsWith('ring-')) {
+  if (hs.id.startsWith('ring-')) return ringLabel(hs.id.slice(5));
+  if (G.held) {
     const itemName = ITEMS[G.held].name;
     if (['door-shore', 'door-cottage', 'door-lighthouse', 'door-ground', 'stairs-up', 'stairs-down'].includes(hs.id)) return hs.label;
     return `Use ${itemName} on ${hs.name}`;
@@ -287,18 +304,21 @@ export function hotspotsFor(scene) {
   ];
 }
 
-// Ring bands: distance from the lens centre within ±11px of the band radius.
+// Ring bands: the NEAREST band within ±16px of its radius wins, so a click
+// between two bands turns the ring it is actually closest to.
 export function ringAt(x, y) {
   if (G.scene !== 'lamp') return null;
   const dx = x - LENS.x;
   const dy = y - LENS.y;
   const d = Math.hypot(dx, dy);
+  let best = null;
+  let bestDist = Infinity;
   for (const name of ['sun', 'moon', 'star']) {
-    if (Math.abs(d - LENS.radii[name]) <= 12) {
-      return { id: `ring-${name}`, name: RING_NAMES[name], label: `Turn the ${RING_NAMES[name]}`, rect: null, walkX: 480, look: L.lensLook, act: () => turnRing(name), take: null };
-    }
+    const dist = Math.abs(d - LENS.radii[name]);
+    if (dist <= 16 && dist < bestDist) { best = name; bestDist = dist; }
   }
-  return null;
+  if (!best) return null;
+  return { id: `ring-${best}`, name: RING_NAMES[best], label: ringLabel(best), rect: null, walkX: 480, look: L.lensLook, act: () => turnRing(best), take: null };
 }
 
 export function hitTest(x, y) {

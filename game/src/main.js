@@ -1,29 +1,69 @@
 // The Lantern Keeper's Last Night — engine: input, walking, the verb bar
 // and satchel, dialogue rendering, title and ending screens.
+// R2: autosave with Continue, touch two-tap preview, a Sound toggle,
+// a guide sparkle for the next step, a keeper grade, and a live-region
+// status line that actually announces the objective.
 
-import { G, W, H, SCENE_H, VERBS, ITEMS, WALK_SPEED, objective, hintText, resetGame } from './state.js';
+import { G, W, H, SCENE_H, VERBS, ITEMS, WALK_SPEED, objective, hintText, resetGame, guideTarget, GUIDE_SCENE, keeperGrade, serializeSave, applySave, saveSignature, SAVE_KEY } from './state.js';
 import { drawScene, SCENE_NAMES, LENS } from './scenes.js';
-import { hitTest, interact, labelFor, hotspotsFor } from './hotspots.js';
+import { hitTest, interact, labelFor, hotspotsFor, touchTapAction } from './hotspots.js';
 import { advanceDialogue, pickChoice, tickDialogue, sayOne } from './dialogue.js';
-import { sfx, setAmbience } from './audio.js';
+import { sfx, setAmbience, setMuted, isMuted } from './audio.js';
 import { applyShot } from './shots.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 canvas.width = W * 2;
 canvas.height = H * 2;
+const statusEl = document.getElementById('status');
 
 const ui = {
   mouse: { x: -100, y: -100 },
   hoverButton: null,
   choiceRects: [],
   beginRect: null,
+  continueRect: null,
   againRect: null,
   keepRect: null,
   hintRect: null,
+  soundRect: null,
   verbRects: [],
   slotRects: [],
+  touchPreview: null, // hotspot id previewed by a first touch tap
+  hasSave: false,
+  lastSaveSig: '',
+  lastObjective: '',
 };
+
+// ---------- storage (all guarded: storage may be unavailable) ----------
+function storageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function storageSet(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } }
+function storageRemove(k) { try { localStorage.removeItem(k); } catch { /* ignore */ } }
+
+ui.hasSave = !!storageGet(SAVE_KEY);
+setMuted(storageGet('lantern-keeper-muted') === '1');
+let bestSecs = Number(storageGet('lantern-keeper-best')) || 0;
+
+let shotMode = false; // screenshot staging must never write a real save
+
+function autosave() {
+  if (!G.started || shotMode) return;
+  const sig = saveSignature();
+  if (sig === ui.lastSaveSig) return;
+  ui.lastSaveSig = sig;
+  storageSet(SAVE_KEY, serializeSave());
+  ui.hasSave = true;
+}
+function clearSave() {
+  storageRemove(SAVE_KEY);
+  ui.hasSave = false;
+  ui.lastSaveSig = '';
+}
+function toggleMute() {
+  setMuted(!isMuted());
+  storageSet('lantern-keeper-muted', isMuted() ? '1' : '0');
+  if (!isMuted()) sfx.click();
+}
 
 function fitCanvas() {
   const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
@@ -39,9 +79,10 @@ fitCanvas();
 
 function toGame(ev) {
   const r = canvas.getBoundingClientRect();
+  const src = ev.touches && ev.touches[0] ? ev.touches[0] : (ev.changedTouches && ev.changedTouches[0]) || ev;
   return {
-    x: ((ev.clientX - r.left) / r.width) * W,
-    y: ((ev.clientY - r.top) / r.height) * H,
+    x: ((src.clientX - r.left) / r.width) * W,
+    y: ((src.clientY - r.top) / r.height) * H,
   };
 }
 function inRect(p, r) { return r && p.x >= r[0] && p.x <= r[0] + r[2] && p.y >= r[1] && p.y <= r[1] + r[3]; }
@@ -86,29 +127,34 @@ function barClick(p) {
   }
 }
 
-canvas.addEventListener('mousemove', (ev) => { ui.mouse = toGame(ev); });
-canvas.addEventListener('contextmenu', (ev) => {
-  ev.preventDefault();
-  if (!G.started || G.dialogue) return;
-  const p = toGame(ev);
-  if (p.y < SCENE_H) sceneClick(p, 'Look');
-});
-canvas.addEventListener('mousedown', (ev) => {
-  const p = toGame(ev);
+function startNight(continueSave) {
+  if (continueSave) {
+    if (!applySave(storageGet(SAVE_KEY))) { ui.hasSave = false; return; }
+    ui.lastSaveSig = saveSignature();
+  } else {
+    resetGame();
+    clearSave();
+  }
+  G.started = true;
+  setAmbience(G.scene);
+  sfx.click();
+  if (!continueSave) {
+    sayOne('The storm took the great lamp an hour past dusk. The Meridian is feeling for the channel — and the reef is patient.', '');
+  } else {
+    sayOne('The night resumes where you left it. The Meridian has not waited, but the reef is still patient.', '');
+  }
+}
+
+function handlePress(p, isTouch) {
   ui.mouse = p;
   G.clicks += 1;
   if (!G.started) {
-    if (inRect(p, ui.beginRect)) {
-      G.started = true;
-      G.startAt = performance.now();
-      setAmbience(G.scene);
-      sfx.click();
-      sayOne('The storm took the great lamp an hour past dusk. The Meridian is feeling for the channel — and the reef is patient.', '');
-    }
+    if (ui.hasSave && inRect(p, ui.continueRect)) { startNight(true); return; }
+    if (inRect(p, ui.beginRect)) startNight(false);
     return;
   }
   if (G.won && !G.keepLooking && !G.dialogue) {
-    if (inRect(p, ui.againRect)) { resetGame(); sfx.click(); return; }
+    if (inRect(p, ui.againRect)) { resetGame(); clearSave(); sfx.click(); return; }
     if (inRect(p, ui.keepRect)) { G.keepLooking = true; sfx.click(); return; }
     return;
   }
@@ -119,24 +165,51 @@ canvas.addEventListener('mousedown', (ev) => {
     advanceDialogue();
     return;
   }
+  if (inRect(p, ui.soundRect)) { toggleMute(); return; }
   if (inRect(p, ui.hintRect)) {
     G.hintsUsed += 1;
     sfx.click();
     sayOne(hintText(), 'Hint');
     return;
   }
-  if (p.y >= SCENE_H) { barClick(p); return; }
+  if (p.y >= SCENE_H) { ui.touchPreview = null; barClick(p); return; }
+  // Touch: first tap on a hotspot only previews its label (no hover on
+  // touch screens); a second tap on the same hotspot acts.
+  if (isTouch) {
+    const hs = hitTest(p.x, p.y);
+    const action = touchTapAction(ui.touchPreview, hs ? hs.id : null);
+    if (action === 'preview') {
+      ui.touchPreview = hs.id;
+      sfx.click();
+      return;
+    }
+    ui.touchPreview = null;
+  }
   sceneClick(p, G.verb);
+}
+
+canvas.addEventListener('mousemove', (ev) => { ui.mouse = toGame(ev); });
+canvas.addEventListener('contextmenu', (ev) => {
+  ev.preventDefault();
+  if (!G.started || G.dialogue) return;
+  const p = toGame(ev);
+  if (p.y < SCENE_H) sceneClick(p, 'Look');
 });
+canvas.addEventListener('mousedown', (ev) => handlePress(toGame(ev), false));
+canvas.addEventListener('touchstart', (ev) => {
+  ev.preventDefault();
+  handlePress(toGame(ev), true);
+}, { passive: false });
+canvas.addEventListener('touchmove', (ev) => {
+  ev.preventDefault();
+  ui.mouse = toGame(ev);
+}, { passive: false });
 
 window.addEventListener('keydown', (ev) => {
   const k = ev.key;
+  if (k === 'm' || k === 'M') { toggleMute(); return; }
   if (!G.started) {
-    if (k === ' ' || k === 'Enter') {
-      G.started = true;
-      G.startAt = performance.now();
-      setAmbience(G.scene);
-    }
+    if (k === ' ' || k === 'Enter') startNight(ui.hasSave);
     return;
   }
   if (k === ' ') {
@@ -168,6 +241,7 @@ window.addEventListener('keydown', (ev) => {
     sayOne(hintText(), 'Hint');
   } else if (k === 'Escape') {
     G.held = null;
+    ui.touchPreview = null;
   } else if (k >= '1' && k <= '6') {
     const id = G.inv[Number(k) - 1];
     if (id) G.held = G.held === id ? null : id;
@@ -257,7 +331,7 @@ function drawBar(c) {
     txt(c, v, x + 30, r[1] + 16, 14, active ? '#141a26' : '#c9d6ea');
   });
   txt(c, G.held ? `Holding: ${ITEMS[G.held].name}` : 'Verbs — or right-click to look', 16, SCENE_H + 62, 12, '#8fa3c0', 'left');
-  txt(c, 'Keys: ←/→ walk · E act · Q verb · 1–6 satchel · H hint', 16, SCENE_H + 82, 11, '#5f7089', 'left');
+  txt(c, 'Keys: ←/→ walk · E act · Q verb · 1–6 satchel · H hint · M sound', 16, SCENE_H + 82, 11, '#5f7089', 'left');
   // Satchel.
   txt(c, 'SATCHEL', 380, SCENE_H + 24, 11, '#8fa3c0', 'left');
   ui.slotRects = [];
@@ -278,19 +352,22 @@ function drawBar(c) {
   }
   // Objective reminder at the right of the bar.
   txt(c, 'Click the scene to walk and act.', 944, SCENE_H + 62, 12, '#8fa3c0', 'right');
-  txt(c, 'Click a satchel item, then its target.', 944, SCENE_H + 82, 11, '#5f7089', 'right');
+  txt(c, 'Touch: tap once to preview, again to act.', 944, SCENE_H + 82, 11, '#5f7089', 'right');
 }
 
 function drawTopBar(c) {
   // Objective, top-left.
-  rr(c, 10, 8, 560, 30, 8, 'rgba(10,15,26,0.72)');
+  rr(c, 10, 8, 520, 30, 8, 'rgba(10,15,26,0.72)');
   txt(c, `✦ ${objective()}`, 22, 23, 13.5, '#f3e2c7', 'left');
-  // Scene name + Hint, top-right.
-  rr(c, 588, 8, 362, 30, 8, 'rgba(10,15,26,0.72)');
-  txt(c, SCENE_NAMES[G.scene], 600, 23, 13.5, '#c9d6ea', 'left');
-  ui.hintRect = [872, 12, 66, 22];
+  // Scene name + Sound + Hint, top-right.
+  rr(c, 538, 8, 412, 30, 8, 'rgba(10,15,26,0.72)');
+  txt(c, SCENE_NAMES[G.scene], 550, 23, 13.5, '#c9d6ea', 'left');
+  ui.soundRect = [800, 12, 62, 22];
+  rr(c, ui.soundRect[0], ui.soundRect[1], ui.soundRect[2], ui.soundRect[3], 6, isMuted() ? '#232c3d' : '#e8b93c');
+  txt(c, isMuted() ? 'Muted' : 'Sound', 831, 23, 12, isMuted() ? '#c9d6ea' : '#141a26');
+  ui.hintRect = [868, 12, 66, 22];
   rr(c, ui.hintRect[0], ui.hintRect[1], ui.hintRect[2], ui.hintRect[3], 6, '#e8b93c');
-  txt(c, 'Hint', 905, 23, 13, '#141a26');
+  txt(c, 'Hint', 901, 23, 13, '#141a26');
 }
 
 function drawDialogue(c) {
@@ -349,6 +426,45 @@ function drawDialogue(c) {
   }
 }
 
+// First hop toward a scene: which door/stair hotspot to sparkle when the
+// guide target lives in another scene.
+function doorToward(from, to) {
+  if (from === to) return null;
+  if (from === 'cottage') return 'door-shore';
+  if (from === 'shore') return to === 'cottage' ? 'door-cottage' : 'door-lighthouse';
+  if (from === 'ground') return to === 'lamp' ? 'stairs-up' : 'door-ground';
+  return 'stairs-down'; // lamp -> anywhere goes down first
+}
+
+function drawGuide(c) {
+  if (!G.started || G.dialogue || G.won) return;
+  const target = guideTarget();
+  if (!target) return;
+  const targetScene = GUIDE_SCENE[target];
+  const wantId = targetScene === G.scene ? target : doorToward(G.scene, targetScene);
+  if (!wantId) return;
+  const hs = hotspotsFor(G.scene).find((h) => h.id === wantId);
+  if (!hs || !hs.rect) return;
+  const [rx, ry, rw, rh] = hs.rect;
+  const cx = rx + rw / 2;
+  const cy = Math.max(52, ry - 14 + Math.sin(G.time * 3) * 3);
+  const pulse = 0.65 + 0.35 * Math.sin(G.time * 4);
+  c.save();
+  c.globalAlpha = pulse;
+  c.fillStyle = '#ffd97a';
+  c.beginPath();
+  c.moveTo(cx, cy - 9);
+  c.lineTo(cx + 5, cy);
+  c.lineTo(cx, cy + 9);
+  c.lineTo(cx - 5, cy);
+  c.closePath();
+  c.fill();
+  c.strokeStyle = 'rgba(255,217,122,0.7)';
+  c.lineWidth = 1.5;
+  c.beginPath(); c.arc(cx, cy, 12 + Math.sin(G.time * 4) * 2, 0, Math.PI * 2); c.stroke();
+  c.restore();
+}
+
 function drawHover(c) {
   // A held (staged) dialogue still shows its hover label for screenshots.
   if (!G.started || (G.dialogue && !G.dialogue.hold)) { G.hover = null; return; }
@@ -368,12 +484,18 @@ function drawHover(c) {
     c.strokeRect(hs.rect[0], hs.rect[1], hs.rect[2], hs.rect[3]);
   }
   c.setLineDash([]);
-  // Label pill near the cursor.
+  // Label pill near the cursor. A touch preview pins the pill above the
+  // hotspot so a finger never hides what it is about to tap.
   const label = labelFor(hs);
   c.font = "700 15px Georgia, 'Times New Roman', serif";
   const w = c.measureText(label).width + 22;
-  const lx = Math.max(8, Math.min(W - w - 8, p.x - w / 2));
-  const ly = Math.max(46, p.y - 44);
+  // A touch preview pins the pill above the hotspot itself, clear of the
+  // finger that tapped it; mouse hover keeps the pill by the cursor.
+  const pinned = ui.touchPreview === hs.id && hs.rect;
+  const anchorX = pinned ? hs.rect[0] + hs.rect[2] / 2 : p.x;
+  const anchorY = pinned ? hs.rect[1] : p.y;
+  const lx = Math.max(8, Math.min(W - w - 8, anchorX - w / 2));
+  const ly = Math.max(46, anchorY - 44);
   rr(c, lx, ly, w, 26, 13, 'rgba(10,15,26,0.92)');
   c.strokeStyle = '#e8b93c';
   c.lineWidth = 1.2;
@@ -395,14 +517,26 @@ function drawTitle(c) {
     'You are Wren, the keeper\'s apprentice. Relight the light.',
   ];
   story.forEach((s, i) => txt(c, s, 480, 244 + i * 24, 16, '#eef3fa'));
-  ui.beginRect = [390, 336, 180, 46];
-  const hover = inRect(ui.mouse, ui.beginRect);
-  rr(c, ui.beginRect[0], ui.beginRect[1], ui.beginRect[2], ui.beginRect[3], 10, hover ? '#f5c95c' : '#e8b93c');
-  txt(c, 'Begin the Night', 480, 359, 19, '#141a26', 'center', '700');
+  if (ui.hasSave) {
+    ui.continueRect = [300, 336, 170, 46];
+    ui.beginRect = [490, 336, 170, 46];
+    const hovC = inRect(ui.mouse, ui.continueRect);
+    rr(c, ui.continueRect[0], ui.continueRect[1], ui.continueRect[2], ui.continueRect[3], 10, hovC ? '#f5c95c' : '#e8b93c');
+    txt(c, 'Continue', 385, 359, 19, '#141a26', 'center', '700');
+    const hovB = inRect(ui.mouse, ui.beginRect);
+    rr(c, ui.beginRect[0], ui.beginRect[1], ui.beginRect[2], ui.beginRect[3], 10, hovB ? '#3a4a66' : '#232c3d');
+    txt(c, 'New Night', 575, 359, 19, '#eef3fa', 'center', '700');
+  } else {
+    ui.continueRect = null;
+    ui.beginRect = [390, 336, 180, 46];
+    const hover = inRect(ui.mouse, ui.beginRect);
+    rr(c, ui.beginRect[0], ui.beginRect[1], ui.beginRect[2], ui.beginRect[3], 10, hover ? '#f5c95c' : '#e8b93c');
+    txt(c, 'Begin the Night', 480, 359, 19, '#141a26', 'center', '700');
+  }
   const how = [
-    'Click to walk · click things to act · right-click looks',
+    'Click to walk · click things to act · right-click looks · touch: tap twice',
     'Pick a verb, hold a satchel item, then click where it belongs',
-    'Keyboard: ←/→ walk · E act · Q verb · 1–6 satchel · H hint · Space talks',
+    'Keyboard: ←/→ walk · E act · Q verb · 1–6 satchel · H hint · M sound',
   ];
   how.forEach((s, i) => txt(c, s, 480, 416 + i * 21, 13.5, '#9fb2cc'));
 }
@@ -410,29 +544,37 @@ function drawTitle(c) {
 function drawEnding(c) {
   c.fillStyle = 'rgba(6,10,20,0.55)';
   c.fillRect(0, 0, W, H);
-  rr(c, 250, 120, 460, 300, 14, 'rgba(14,20,34,0.96)');
+  rr(c, 250, 110, 460, 320, 14, 'rgba(14,20,34,0.96)');
   c.strokeStyle = '#e8b93c';
   c.lineWidth = 2;
-  c.beginPath(); c.roundRect(250, 120, 460, 300, 14); c.stroke();
-  txt(c, 'THE LIGHT IS TURNING', 480, 162, 26, '#f3e2c7', 'center', '700');
-  txt(c, 'The Meridian rides safe in the channel,', 480, 196, 16, '#eef3fa');
-  txt(c, 'and Bram\'s lamp burns on without him — this once.', 480, 220, 16, '#eef3fa');
+  c.beginPath(); c.roundRect(250, 110, 460, 320, 14); c.stroke();
+  txt(c, 'THE LIGHT IS TURNING', 480, 152, 26, '#f3e2c7', 'center', '700');
+  txt(c, 'The Meridian rides safe in the channel,', 480, 186, 16, '#eef3fa');
+  txt(c, 'and Bram\'s lamp burns on without him — this once.', 480, 210, 16, '#eef3fa');
   const secs = Math.max(0, Math.round(((G.wonAt || performance.now()) - G.startAt) / 1000));
   const mm = String(Math.floor(secs / 60)).padStart(2, '0');
   const ss = String(secs % 60).padStart(2, '0');
-  txt(c, `Time ${mm}:${ss}   ·   Clicks ${G.clicks}   ·   Hints ${G.hintsUsed}`, 480, 262, 17, '#e8b93c');
-  txt(c, G.hintsUsed === 0 ? 'Not a single hint. Bram would grunt approvingly.' : 'The light does not care how you lit it. It burns.', 480, 292, 14.5, '#c9d6ea');
-  ui.againRect = [300, 330, 160, 42];
-  ui.keepRect = [500, 330, 160, 42];
+  const kg = keeperGrade(secs, G.hintsUsed, G.clicks);
+  txt(c, `Keeper Grade ${kg.grade}`, 480, 248, 22, '#e8b93c', 'center', '700');
+  txt(c, `Time ${mm}:${ss}   ·   Clicks ${G.clicks}   ·   Hints ${G.hintsUsed}`, 480, 276, 16, '#e8b93c');
+  if (bestSecs && secs >= bestSecs) {
+    const bm = String(Math.floor(bestSecs / 60)).padStart(2, '0');
+    const bs = String(bestSecs % 60).padStart(2, '0');
+    txt(c, `Best night: ${bm}:${bs}`, 480, 298, 13, '#8fa3c0');
+  }
+  txt(c, kg.line, 480, 322, 14.5, '#c9d6ea');
+  ui.againRect = [300, 342, 160, 42];
+  ui.keepRect = [500, 342, 160, 42];
   rr(c, ui.againRect[0], ui.againRect[1], 160, 42, 9, inRect(ui.mouse, ui.againRect) ? '#f5c95c' : '#e8b93c');
-  txt(c, 'Play Again', 380, 351, 16, '#141a26', 'center', '700');
+  txt(c, 'Play Again', 380, 363, 16, '#141a26', 'center', '700');
   rr(c, ui.keepRect[0], ui.keepRect[1], 160, 42, 9, inRect(ui.mouse, ui.keepRect) ? '#3a4a66' : '#232c3d');
-  txt(c, 'Keep Looking', 580, 351, 16, '#eef3fa', 'center', '700');
+  txt(c, 'Keep Looking', 580, 363, 16, '#eef3fa', 'center', '700');
 }
 
 // ---------- main loop ----------
 
 let last = performance.now();
+let bestRecordedFor = 0;
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
@@ -458,6 +600,23 @@ function frame(now) {
     }
   }
   tickDialogue(dt);
+  autosave();
+  if (!shotMode && G.won && G.wonAt && bestRecordedFor !== G.wonAt) {
+    bestRecordedFor = G.wonAt;
+    const secs = Math.max(0, Math.round((G.wonAt - G.startAt) / 1000));
+    if (!bestSecs || secs < bestSecs) {
+      bestSecs = secs;
+      storageSet('lantern-keeper-best', String(secs));
+    }
+  }
+  // Announce objective changes to assistive tech via the live region.
+  if (statusEl && G.started) {
+    const o = objective();
+    if (o !== ui.lastObjective) {
+      ui.lastObjective = o;
+      statusEl.textContent = o;
+    }
+  }
 
   ctx.setTransform(2, 0, 0, 2, 0, 0);
   canvas.style.cursor = 'default';
@@ -465,6 +624,7 @@ function frame(now) {
     drawTitle(ctx);
   } else {
     drawScene(ctx);
+    drawGuide(ctx);
     drawHover(ctx);
     drawTopBar(ctx);
     drawBar(ctx);
@@ -476,7 +636,7 @@ function frame(now) {
 
 // Screenshot staging + a read-only hook for automated playtests.
 const shot = new URLSearchParams(location.search).get('shot');
-if (shot) applyShot(shot, ui);
+if (shot) { shotMode = true; applyShot(shot, ui); }
 window.lanternKeeper = { state: G, ui };
 
 requestAnimationFrame(frame);

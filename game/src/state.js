@@ -1,5 +1,7 @@
 // The Lantern Keeper's Last Night — game state, items, objectives, hints.
 // One mutable state object (G) plus small helpers the other modules share.
+// R2 adds: a versioned autosave (serialize/apply), a first-steps guide
+// target, and the keeper grade shown on the ending card.
 
 export const W = 960;          // logical canvas width
 export const H = 540;          // logical canvas height
@@ -113,12 +115,107 @@ export function hintText() {
   if (f.storeUnlocked) return 'Hold the oil can, then click the drum inside the store.';
   if (has('striker')) return 'Hold the brass key, then click the padlocked oil-store door.';
   if (f.crabGone) return 'The striker glints in the tide pool now that the crab has moved on.';
+  if (has('can') && !has('biscuit')) return 'The crab trades for a biscuit — the tin on the cottage shelf has more.';
   if (has('can')) return 'Crabs trade. Hold the biscuit in your satchel, then click the tide pool.';
   if (has('key') && has('biscuit')) return 'An empty oil can rides in the rowboat on the shore.';
   if (f.bramCrab && !has('key')) return 'The brass key hangs on the coat hook by the cottage door.';
   if (f.bramCrab) return 'The biscuit tin sits on the cottage shelf. Take a biscuit.';
   if (f.readLog) return 'Talk to Bram. Ask him about the lamp, then about the striker.';
   return 'The logbook on the cottage desk lists what the lamp needs.';
+}
+
+// The hotspot the guide sparkle points at next, or null when the night
+// needs no pointing (rings stage, or already won). Furthest-first like
+// objective(), so spent items never pull the sparkle backwards.
+export function guideTarget() {
+  const f = G.flags;
+  if (!G.started || G.won) return null;
+  if (f.lit) return null; // rings carry their own readouts
+  if (f.oiled) return 'lamp';
+  if (f.canFull) return 'lamp';
+  if (f.storeUnlocked) return 'drum';
+  if (has('striker')) return 'store';
+  if (f.crabGone) return 'pool';
+  if (has('can')) return has('biscuit') ? 'pool' : 'tin';
+  if (has('key') && has('biscuit')) return 'boat';
+  if (f.bramCrab && !has('key')) return 'key';
+  if (f.bramCrab) return 'tin';
+  if (f.readLog) return 'bram';
+  return 'logbook';
+}
+
+// Which scene each guide target lives in (main.js hops through doors).
+export const GUIDE_SCENE = {
+  logbook: 'cottage', bram: 'cottage', key: 'cottage', tin: 'cottage',
+  boat: 'shore', pool: 'shore', store: 'ground', drum: 'ground', lamp: 'lamp',
+};
+
+// Keeper grade for the ending card: speed matters, hints matter more.
+export function keeperGrade(secs, hints, clicks) {
+  const score = secs + hints * 90 + Math.max(0, clicks - 60) * 2;
+  if (hints === 0 && score <= 420) return { grade: 'S', line: 'Not a single hint. Bram would grunt approvingly.' };
+  if (score <= 600) return { grade: 'A', line: 'A keeper\'s night, cleanly kept.' };
+  if (score <= 1000) return { grade: 'B', line: 'The light does not care how you lit it. It burns.' };
+  return { grade: 'C', line: 'Slow, smoky, and saved. The Meridian thanks you anyway.' };
+}
+
+// ---------- autosave (R2) ----------
+// Versioned, validated snapshot of everything a resumed night needs.
+// Dialogue/pending are transient and never saved; Wren resumes standing
+// in the saved scene.
+export const SAVE_KEY = 'lantern-keeper-save-v1';
+const SAVE_VERSION = 1;
+const SCENES = ['cottage', 'shore', 'ground', 'lamp'];
+const FLAG_KEYS = ['readLog', 'bramLamp', 'bramCrab', 'tinOpened', 'crabGone', 'storeUnlocked', 'canFull', 'oiled', 'lit'];
+
+export function serializeSave() {
+  return JSON.stringify({
+    v: SAVE_VERSION,
+    scene: G.scene,
+    verb: G.verb,
+    inv: [...G.inv],
+    flags: { ...G.flags },
+    rings: { ...G.rings },
+    wrenX: Math.round(G.wren.x),
+    clicks: G.clicks,
+    hintsUsed: G.hintsUsed,
+    elapsedMs: G.startAt ? Math.max(0, Math.round(performance.now() - G.startAt)) : 0,
+    won: G.won,
+  });
+}
+
+// Cheap change detector so main.js only writes storage when progress moved.
+export function saveSignature() {
+  return [G.scene, G.inv.join(','), FLAG_KEYS.map((k) => (G.flags[k] ? 1 : 0)).join(''),
+    G.rings.sun, G.rings.moon, G.rings.star, G.won ? 1 : 0].join('|');
+}
+
+export function applySave(json) {
+  if (typeof json !== 'string' || !json) return false;
+  let s;
+  try { s = JSON.parse(json); } catch { return false; }
+  if (!s || s.v !== SAVE_VERSION || !SCENES.includes(s.scene)) return false;
+  if (!Array.isArray(s.inv) || !s.inv.every((id) => ITEMS[id])) return false;
+  if (!s.flags || !FLAG_KEYS.every((k) => typeof s.flags[k] === 'boolean')) return false;
+  const r = s.rings;
+  if (!r || !['sun', 'moon', 'star'].every((k) => Number.isInteger(r[k]) && r[k] >= 0 && r[k] <= 3)) return false;
+  G.scene = s.scene;
+  G.verb = VERBS.includes(s.verb) ? s.verb : 'Walk';
+  G.inv = [...new Set(s.inv)];
+  G.flags = { ...s.flags };
+  G.rings = { sun: r.sun, moon: r.moon, star: r.star };
+  G.wren = { x: Math.max(28, Math.min(932, Number(s.wrenX) || 300)), tx: 0, walking: false, face: 1, step: 0 };
+  G.wren.tx = G.wren.x;
+  G.held = null;
+  G.pending = null;
+  G.dialogue = null;
+  G.clicks = Math.max(0, Number(s.clicks) || 0);
+  G.hintsUsed = Math.max(0, Number(s.hintsUsed) || 0);
+  G.won = !!s.won;
+  G.keepLooking = G.won;
+  G.startAt = performance.now() - Math.max(0, Number(s.elapsedMs) || 0);
+  G.wonAt = G.won ? performance.now() : 0;
+  return true;
 }
 
 export function resetGame() {

@@ -1,14 +1,28 @@
 // Synthesised sound: every noise in the game is made with WebAudio.
 // No audio files, no network. The context starts on the first click.
+// R2: a master gain carries a mute toggle (M key / Sound button), and
+// ensure() no longer assumes a browser global exists.
 
 let ctx = null;
 let waveGain = null;
+let master = null;
+let muted = false;
+
+export function setMuted(m) {
+  muted = !!m;
+  if (master && ctx) master.gain.setTargetAtTime(muted ? 0 : 1, ctx.currentTime, 0.03);
+}
+export function isMuted() { return muted; }
 
 function ensure() {
+  if (typeof window === 'undefined') return null;
   if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return ctx; }
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return null;
   ctx = new AC();
+  master = ctx.createGain();
+  master.gain.value = muted ? 0 : 1;
+  master.connect(ctx.destination);
   // Shore ambience: looped filtered noise, gain follows the scene.
   const len = ctx.sampleRate * 2;
   const buf = ctx.createBuffer(1, len, ctx.sampleRate);
@@ -27,7 +41,7 @@ function ensure() {
   filt.frequency.value = 420;
   waveGain = ctx.createGain();
   waveGain.gain.value = 0;
-  src.connect(filt).connect(waveGain).connect(ctx.destination);
+  src.connect(filt).connect(waveGain).connect(master);
   src.start();
   const lfo = ctx.createOscillator();
   lfo.frequency.value = 0.11;
@@ -56,7 +70,7 @@ function tone(freq, dur, type = 'sine', vol = 0.12, slideTo = null, delay = 0) {
   g.gain.setValueAtTime(0, t);
   g.gain.linearRampToValueAtTime(vol, t + 0.012);
   g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-  osc.connect(g).connect(c.destination);
+  osc.connect(g).connect(master);
   osc.start(t);
   osc.stop(t + dur + 0.05);
 }
@@ -77,7 +91,7 @@ function noiseBurst(dur, freq, vol = 0.1, delay = 0) {
   filt.Q.value = 1.1;
   const g = c.createGain();
   g.gain.value = vol;
-  src.connect(filt).connect(g).connect(c.destination);
+  src.connect(filt).connect(g).connect(master);
   src.start(t);
 }
 
